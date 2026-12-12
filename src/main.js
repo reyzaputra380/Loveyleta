@@ -1,9 +1,17 @@
 import './style.css';
 import LZString from 'lz-string';
+import {
+  isSupabaseConfigured,
+  saveCardToSupabase,
+  fetchCardFromSupabase,
+  markCardOpenedInSupabase,
+  incrementCardReactionInSupabase,
+} from './supabase.js';
 
 const FOOTER_TEXT = 'Made by Mbledos, Naufal Dzaky Jayasasmita & Afreyza Tri Ananda Putra';
 
 const DEFAULT_DATA = {
+  cardId: '',
   recipient: 'Aya',
   sender: 'Reyza',
   game: 'scratch', // 'scratch' | 'catch'
@@ -17,6 +25,7 @@ const DEFAULT_DATA = {
     'Hai sayang,\n\nCuma mau bilang makasih banyak udah sabar, pengertian, dan selalu jadi tempat pulang paling nyaman buat aku.\n\nSemoga kita terus bareng, ketawa bareng, dan ngelewatin banyak hal seru ke depannya ya. You mean the world to me! ❤️',
   photo: '',
   photoId: '',
+  reactionsCount: 0,
 };
 
 const appEl = document.getElementById('app');
@@ -34,6 +43,8 @@ const state = {
   previewDevice: detectViewportMode(), // 'mobile' | 'desktop'
   previewPhase: 'reveal', // 'gate' | 'reveal'
   previewMode: false,
+  loadingCard: false,
+  loadError: '',
   data: { ...DEFAULT_DATA },
   shareUrl: '',
   photoStats: '',
@@ -57,6 +68,25 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function uint8ToBase64Url(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToUint8(str) {
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  const binary = atob(b64 + pad);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 function encodePayload(data) {
   const textPayload = {
     r: data.recipient,
@@ -70,12 +100,31 @@ function encodePayload(data) {
     l: data.letter,
     p: data.photoId || '',
   };
-  return LZString.compressToEncodedURIComponent(JSON.stringify(textPayload));
+  const compressed = LZString.compressToUint8Array(JSON.stringify(textPayload));
+  return uint8ToBase64Url(compressed);
 }
 
 function decodePayload(encoded) {
+  const clean = String(encoded || '').trim();
+  if (!clean) return null;
+
+  let raw = null;
   try {
-    const raw = LZString.decompressFromEncodedURIComponent(encoded);
+    raw = LZString.decompressFromUint8Array(base64UrlToUint8(clean));
+  } catch {
+    raw = null;
+  }
+
+  // Fallback for legacy compressToEncodedURIComponent links (repairing spaces -> '+')
+  if (!raw) {
+    try {
+      raw = LZString.decompressFromEncodedURIComponent(clean.replace(/ /g, '+'));
+    } catch {
+      raw = null;
+    }
+  }
+
+  try {
     if (!raw) return null;
     const p = JSON.parse(raw);
     let photo = '';
@@ -165,8 +214,25 @@ function vibrate(pattern) {
 function buildShareUrl(data) {
   const hash = encodePayload(data);
   const url = new URL(window.location.href);
+  url.searchParams.delete('c');
   url.hash = `d=${hash}`;
   return url.toString();
+}
+
+function buildCloudShareUrl(cardId) {
+  const url = new URL(window.location.origin + window.location.pathname);
+  url.searchParams.set('c', cardId);
+  return url.toString();
+}
+
+function applyDefaultViewFromData(data) {
+  if (data.defaultView === 'mobile' || data.defaultView === 'desktop') {
+    state.viewMode = data.defaultView;
+    state.modeLocked = true;
+  } else {
+    state.viewMode = detectViewportMode();
+    state.modeLocked = false;
+  }
 }
 
 function parseRouteFromHash() {
@@ -174,21 +240,64 @@ function parseRouteFromHash() {
   if (hash.startsWith('#d=')) {
     const decoded = decodePayload(hash.slice(3));
     if (decoded) {
-      state.data = decoded;
+      state.data = { ...DEFAULT_DATA, ...decoded };
       state.view = 'recipient';
       state.recipientPhase = 'gate';
       state.previewMode = false;
-      if (decoded.defaultView === 'mobile' || decoded.defaultView === 'desktop') {
-        state.viewMode = decoded.defaultView;
-        state.modeLocked = true;
-      } else {
-        state.viewMode = detectViewportMode();
-        state.modeLocked = false;
-      }
+      state.loadError = '';
+      applyDefaultViewFromData(decoded);
       return true;
     }
+    state.view = 'recipient';
+    state.previewMode = false;
+    state.loadError =
+      'Tautan kejutan (#d=...) terpotong atau rusak saat disalin. Minta pengirim mengirim ulang tautan atau aktifkan Supabase agar link lebih pendek.';
+    return true;
   }
   return false;
+}
+
+async function initRoute() {
+  const params = new URLSearchParams(window.location.search);
+  const hash = window.location.hash || '';
+  const cloudId =
+    params.get('c')?.trim() || (hash.startsWith('#c=') ? hash.slice(3).trim() : '');
+
+  if (cloudId) {
+    if (!isSupabaseConfigured()) {
+      state.view = 'recipient';
+      state.loadError =
+        'Kartu ini memakai link Cloud Supabase (?c=...), tetapi VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum dikonfigurasi.';
+      render();
+      return;
+    }
+
+    state.view = 'recipient';
+    state.loadingCard = true;
+    state.loadError = '';
+    render();
+
+    try {
+      const card = await fetchCardFromSupabase(cloudId);
+      state.loadingCard = false;
+      if (!card) {
+        state.loadError = 'Kartu kejutan tidak ditemukan atau tautan sudah tidak valid.';
+      } else {
+        state.data = { ...DEFAULT_DATA, ...card };
+        state.recipientPhase = 'gate';
+        state.previewMode = false;
+        applyDefaultViewFromData(card);
+      }
+    } catch (err) {
+      state.loadingCard = false;
+      state.loadError = `Gagal memuat kartu dari Supabase: ${err.message}`;
+    }
+    render();
+    return;
+  }
+
+  parseRouteFromHash();
+  render();
 }
 
 /* =========================================================
@@ -365,9 +474,17 @@ function renderShell(innerHtml, { showPreviewBar = false } = {}) {
   shellEl?.prepend(ambientLayer);
 
   document.getElementById('nav-home-btn')?.addEventListener('click', () => {
-    if (state.view === 'recipient' && !state.previewMode && window.location.hash.startsWith('#d=')) {
+    if (
+      state.view === 'recipient' &&
+      !state.previewMode &&
+      (window.location.hash.startsWith('#d=') ||
+        window.location.hash.startsWith('#c=') ||
+        window.location.search.includes('c='))
+    ) {
       window.history.replaceState(null, '', window.location.pathname);
     }
+    state.loadError = '';
+    state.loadingCard = false;
     state.previewMode = false;
     state.view = 'landing';
     render();
@@ -739,12 +856,22 @@ function renderBuilder() {
       </label>
 
       <div class="row">
-        <button type="submit" class="btn">Generate Link Kejutan 🔗</button>
+        <button type="submit" class="btn" id="generate-link-btn">Generate Link Kejutan 🔗</button>
         <button type="button" class="btn ghost" id="toggle-preview-bottom">Live Preview Fullscreen ⛶</button>
       </div>
 
+      <span class="hint" id="backend-mode-hint">${
+        isSupabaseConfigured()
+          ? '☁️ Supabase Backend aktif — foto & pesan akan tersimpan di cloud dengan link pendek.'
+          : '🔗 Mode Stateless aktif — isi VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY untuk simpan foto & link pendek ke Supabase.'
+      }</span>
+
       <div class="link-box ${state.shareUrl ? 'show' : ''}" id="share-box">
-        <small><b>Link siap dikirim!</b> (Teks terkompresi via LZ-String di URL hash)</small>
+        <small id="share-box-title"><b>Link siap dikirim!</b> ${
+          state.data.cardId
+            ? '(Tersimpan di Supabase Cloud ☁️)'
+            : '(Teks terkompresi via LZ-String di URL hash)'
+        }</small>
         <input type="text" id="share-url-input" readonly value="${escapeHtml(state.shareUrl)}" />
         <div class="row">
           <button type="button" class="btn" id="copy-link-btn">Salin Link 📋</button>
@@ -899,13 +1026,61 @@ function renderBuilder() {
   document.getElementById('toggle-preview-bottom')?.addEventListener('click', openFullPreview);
   document.getElementById('expand-preview-btn')?.addEventListener('click', openFullPreview);
 
-  form?.addEventListener('submit', (e) => {
+  form?.addEventListener('submit', async (e) => {
     e.preventDefault();
     syncFromForm();
-    state.shareUrl = buildShareUrl(state.data);
-    window.history.replaceState(null, '', `#d=${encodePayload(state.data)}`);
+
+    const genBtn = document.getElementById('generate-link-btn');
     const box = document.getElementById('share-box');
+    const titleEl = document.getElementById('share-box-title');
     const urlInput = document.getElementById('share-url-input');
+    const statusEl = document.getElementById('copy-status');
+
+    if (isSupabaseConfigured()) {
+      if (genBtn) {
+        genBtn.disabled = true;
+        genBtn.textContent = 'Menyimpan ke Supabase... ⏳';
+      }
+      try {
+        const saved = await saveCardToSupabase(state.data);
+        state.data.cardId = saved.cardId;
+        state.data.reactionsCount = 0;
+        if (saved.photoUrl) {
+          state.data.photo = saved.photoUrl;
+        }
+        state.shareUrl = buildCloudShareUrl(saved.cardId);
+        window.history.replaceState(null, '', `?c=${encodeURIComponent(saved.cardId)}`);
+        if (titleEl) {
+          titleEl.innerHTML = '<b>Link Cloud Supabase siap dikirim! ☁️</b>';
+        }
+        if (statusEl) {
+          statusEl.textContent = 'Kartu & foto tersimpan aman di Supabase.';
+        }
+      } catch (err) {
+        state.data.cardId = '';
+        state.shareUrl = buildShareUrl(state.data);
+        window.history.replaceState(null, '', `#d=${encodePayload(state.data)}`);
+        if (titleEl) {
+          titleEl.innerHTML = '<b>Link fallback siap dikirim!</b> (Gagal simpan ke Supabase)';
+        }
+        if (statusEl) {
+          statusEl.textContent = err.message || 'Gagal menghubungi Supabase; memakai URL hash.';
+        }
+      } finally {
+        if (genBtn) {
+          genBtn.disabled = false;
+          genBtn.textContent = 'Generate Link Kejutan 🔗';
+        }
+      }
+    } else {
+      state.data.cardId = '';
+      state.shareUrl = buildShareUrl(state.data);
+      window.history.replaceState(null, '', `#d=${encodePayload(state.data)}`);
+      if (titleEl) {
+        titleEl.innerHTML = '<b>Link siap dikirim!</b> (Teks terkompresi via LZ-String di URL hash)';
+      }
+    }
+
     if (urlInput) urlInput.value = state.shareUrl;
     box?.classList.add('show');
     box?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -926,14 +1101,15 @@ function renderBuilder() {
 
   document.getElementById('open-link-btn')?.addEventListener('click', () => {
     syncFromForm();
-    window.location.hash = `d=${encodePayload(state.data)}`;
+    if (state.data.cardId) {
+      window.history.replaceState(null, '', `?c=${encodeURIComponent(state.data.cardId)}`);
+    } else {
+      window.location.hash = `d=${encodePayload(state.data)}`;
+    }
     state.previewMode = false;
     state.recipientPhase = 'gate';
     state.view = 'recipient';
-    if (state.data.defaultView === 'mobile' || state.data.defaultView === 'desktop') {
-      state.viewMode = state.data.defaultView;
-      state.modeLocked = true;
-    }
+    applyDefaultViewFromData(state.data);
     render();
   });
 }
@@ -991,6 +1167,9 @@ function renderRecipientGate() {
 
   const unlockGreeting = () => {
     vibrate([60, 40, 120]);
+    if (state.data.cardId && !state.previewMode) {
+      markCardOpenedInSupabase(state.data.cardId);
+    }
     const container = document.getElementById('gate-container');
     container?.classList.add('fade-out');
     setTimeout(() => {
@@ -1052,6 +1231,22 @@ function initScratchCard(onUnlock) {
   }
 
   drawFoil();
+
+  const onWrapResize = () => {
+    if (!unlocked && strokeCount === 0) {
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && (Math.round(rect.width) !== width || Math.round(rect.height) !== height)) {
+        drawFoil();
+      }
+    }
+  };
+
+  let resizeObserver = null;
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(onWrapResize);
+    resizeObserver.observe(wrap);
+  }
+  const rafResizeId = requestAnimationFrame(onWrapResize);
 
   function getPos(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
@@ -1148,6 +1343,8 @@ function initScratchCard(onUnlock) {
   canvas.addEventListener('touchend', onTouchEnd, { passive: false });
 
   return () => {
+    cancelAnimationFrame(rafResizeId);
+    resizeObserver?.disconnect();
     canvas.removeEventListener('mousedown', onMouseDown);
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
@@ -1306,6 +1503,9 @@ function renderRecipientReveal() {
       <button type="button" class="reaction-btn" data-react="🥰">🥰</button>
       <button type="button" class="reaction-btn" data-react="✨">✨</button>
       <button type="button" class="reaction-btn" data-react="🌹">🌹</button>
+      <span class="pill" id="reaction-count-badge" style="margin-left:4px;padding:4px 10px;">
+        💕 <b id="reaction-count-val">${Number(d.reactionsCount || 0)}</b>
+      </span>
     </div>
   `;
 
@@ -1410,7 +1610,7 @@ function renderRecipientReveal() {
   });
 
   document.querySelectorAll('.reaction-btn').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const emoji = btn.getAttribute('data-react');
       const rect = btn.getBoundingClientRect();
@@ -1420,6 +1620,18 @@ function renderRecipientReveal() {
         setTimeout(() => spawnHeartParticle(cx + (Math.random() - 0.5) * 20, cy, emoji), i * 65);
       }
       vibrate(15);
+
+      state.data.reactionsCount = Number(state.data.reactionsCount || 0) + 1;
+      const countEl = document.getElementById('reaction-count-val');
+      if (countEl) countEl.textContent = String(state.data.reactionsCount);
+
+      if (state.data.cardId && !state.previewMode) {
+        const persisted = await incrementCardReactionInSupabase(state.data.cardId);
+        if (typeof persisted === 'number' && countEl) {
+          state.data.reactionsCount = persisted;
+          countEl.textContent = String(persisted);
+        }
+      }
     });
   });
 
@@ -1459,8 +1671,55 @@ function renderRecipientReveal() {
   };
 }
 
+function renderStatusCard(icon, title, message, showRetryHome = true) {
+  const isDesktop = state.viewMode === 'desktop';
+  const hasCloudParam =
+    window.location.search.includes('c=') || window.location.hash.startsWith('#c=');
+  const inner = `
+    <div style="display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;width:100%;">
+      <div class="hero-emoji">${icon}</div>
+      <h2 style="font-size:${isDesktop ? '24px' : '19px'};">${escapeHtml(title)}</h2>
+      <p class="sub">${escapeHtml(message)}</p>
+      ${
+        showRetryHome
+          ? `<div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center;">
+              ${
+                hasCloudParam
+                  ? `<button type="button" class="btn" id="status-retry-btn">🔄 Coba Muat Ulang</button>`
+                  : ''
+              }
+              <button type="button" class="btn ${hasCloudParam ? 'ghost' : ''}" id="status-home-btn">Buat Kartu Kejutan Baru 💌</button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+  renderShell(
+    isDesktop ? `<section class="gate-desktop-card glass-panel">${inner}</section>` : inner
+  );
+  document.getElementById('status-retry-btn')?.addEventListener('click', () => {
+    initRoute();
+  });
+  document.getElementById('status-home-btn')?.addEventListener('click', () => {
+    window.history.replaceState(null, '', window.location.pathname);
+    state.loadError = '';
+    state.loadingCard = false;
+    state.data = { ...DEFAULT_DATA };
+    state.view = 'landing';
+    render();
+  });
+}
+
 function render() {
   if (state.view === 'recipient') {
+    if (state.loadingCard) {
+      renderStatusCard('💌', 'Membuka Kejutan...', 'Mengambil kartu spesial dari Supabase Cloud.', false);
+      return;
+    }
+    if (state.loadError) {
+      renderStatusCard('💔', 'Kartu Tidak Dapat Dimuat', state.loadError, true);
+      return;
+    }
     if (state.recipientPhase === 'reveal') {
       renderRecipientReveal();
     } else {
@@ -1489,10 +1748,16 @@ window.addEventListener('resize', () => {
 });
 
 window.addEventListener('hashchange', () => {
-  if (parseRouteFromHash()) {
+  initRoute();
+});
+
+window.addEventListener('error', (event) => {
+  if (!appEl.innerHTML.trim()) {
+    state.view = 'recipient';
+    state.loadingCard = false;
+    state.loadError = `Terjadi kendala saat membuka halaman: ${event.message || 'Unknown error'}`;
     render();
   }
 });
 
-parseRouteFromHash();
-render();
+initRoute();
